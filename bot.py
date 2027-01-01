@@ -1,24 +1,39 @@
 import asyncio
 import logging
+import os
 import random
 import time
 from datetime import datetime
 
 import aiosqlite
+from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+
+load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = "3695:LEYsuclp3-yXqwf6WJEXf_7Jfzi_omNM"
-ADMIN_IDS = set()          # <-- добавьте сюда свой Telegram user_id (можно несколько), напр. {123456789}
-DB_PATH = "game.db"
+# ==================== НАСТРОЙКИ ====================
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "3695:LEYsuclp3-yXqwf6WJEXf_7Jfzi_omNM")
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+DB_PATH = os.getenv("DB_PATH", "game.db")
+TAX = float(os.getenv("TAX", "0.05"))
+API_BASE = os.getenv("API_BASE", "https://app.orbitcall.ru")
 
 ITEMS = {
     "coin":    {"name": "🪙 Обычная монета",    "price": 100,   "sell": 50,   "desc": "Обычная монетка."},
@@ -32,15 +47,19 @@ ITEMS = {
     "crown":   {"name": "👑 Корона",            "price": 10000, "sell": 5000, "desc": "Символ власти."},
 }
 
-TAX = 0.05  # 5% налог с продажи на аукционе
-
 router = Router()
 
 
-# ==================== DB ====================
+# ==================== БАЗА ДАННЫХ ====================
+
+async def db_connect():
+    return await aiosqlite.connect(DB_PATH, timeout=30)
+
 
 async def db_init():
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA busy_timeout=5000;")
         await db.executescript("""
         CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
@@ -92,12 +111,14 @@ async def db_init():
 
 
 async def ensure_user(user_id, username, first_name):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         async with db.execute("SELECT user_id FROM users WHERE user_id=?", (user_id,)) as cur:
             row = await cur.fetchone()
         if row:
-            await db.execute("UPDATE users SET username=?, first_name=? WHERE user_id=?",
-                             (username, first_name, user_id))
+            await db.execute(
+                "UPDATE users SET username=?, first_name=? WHERE user_id=?",
+                (username, first_name, user_id)
+            )
         else:
             await db.execute(
                 "INSERT INTO users (user_id, username, first_name, balance, created_at) VALUES (?,?,?,?,?)",
@@ -107,7 +128,7 @@ async def ensure_user(user_id, username, first_name):
 
 
 async def get_user(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)) as cur:
             row = await cur.fetchone()
@@ -119,21 +140,23 @@ async def update_user(user_id, **kwargs):
         return
     cols = ", ".join(f"{k}=?" for k in kwargs)
     vals = list(kwargs.values()) + [user_id]
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         await db.execute(f"UPDATE users SET {cols} WHERE user_id=?", vals)
         await db.commit()
 
 
 async def add_balance(user_id, amount, reason="unknown"):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         await db.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amount, user_id))
-        await db.execute("INSERT INTO transactions (user_id, amount, reason, created_at) VALUES (?,?,?,?)",
-                         (user_id, amount, reason, int(time.time())))
+        await db.execute(
+            "INSERT INTO transactions (user_id, amount, reason, created_at) VALUES (?,?,?,?)",
+            (user_id, amount, reason, int(time.time()))
+        )
         await db.commit()
 
 
 async def add_item(user_id, item_id, qty=1):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         await db.execute(
             "INSERT INTO inventory (user_id, item_id, quantity) VALUES (?,?,?) "
             "ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + ?",
@@ -143,22 +166,31 @@ async def add_item(user_id, item_id, qty=1):
 
 
 async def remove_item(user_id, item_id, qty=1):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT quantity FROM inventory WHERE user_id=? AND item_id=?", (user_id, item_id)) as cur:
+    async with await db_connect() as db:
+        async with db.execute(
+            "SELECT quantity FROM inventory WHERE user_id=? AND item_id=?", (user_id, item_id)
+        ) as cur:
             row = await cur.fetchone()
         if not row or row[0] < qty:
             return False
-        await db.execute("UPDATE inventory SET quantity = quantity - ? WHERE user_id=? AND item_id=?",
-                         (qty, user_id, item_id))
-        await db.execute("DELETE FROM inventory WHERE user_id=? AND item_id=? AND quantity<=0", (user_id, item_id))
+        await db.execute(
+            "UPDATE inventory SET quantity = quantity - ? WHERE user_id=? AND item_id=?",
+            (qty, user_id, item_id)
+        )
+        await db.execute(
+            "DELETE FROM inventory WHERE user_id=? AND item_id=? AND quantity<=0",
+            (user_id, item_id)
+        )
         await db.commit()
         return True
 
 
 async def get_inventory(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT item_id, quantity FROM inventory WHERE user_id=? AND quantity>0", (user_id,)) as cur:
+        async with db.execute(
+            "SELECT item_id, quantity FROM inventory WHERE user_id=? AND quantity>0", (user_id,)
+        ) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
@@ -174,12 +206,11 @@ async def add_xp(user_id, amount):
         xp -= level * 100
         level += 1
         leveled = True
-    if leveled or amount:
-        await update_user(user_id, xp=xp, level=level)
+    await update_user(user_id, xp=xp, level=level)
     return leveled
 
 
-# ==================== HELPERS ====================
+# ==================== КЛАВИАТУРЫ / ХЕЛПЕРЫ ====================
 
 def back_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -201,7 +232,7 @@ def main_menu_kb():
 
 
 async def is_admin(bot: Bot, event) -> bool:
-    """Проверка прав администратора через Telegram API (getChatMember) + ADMIN_IDS."""
+    """Проверка прав администратора: ADMIN_IDS + get_chat_member для групп."""
     user = event.from_user
     if user.id in ADMIN_IDS:
         return True
@@ -233,7 +264,7 @@ class UserMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-# ==================== FSM STATES ====================
+# ==================== FSM ====================
 
 class BidState(StatesGroup):
     amount = State()
@@ -247,11 +278,15 @@ class CreateAuction(StatesGroup):
     duration = State()
 
 
-# ==================== ОСНОВНЫЕ КОМАНДЫ ====================
+# ==================== БАЗОВЫЕ КОМАНДЫ ====================
 
 @router.message(CommandStart())
 async def cmd_start(message: Message):
-    await ensure_user(message.from_user.id, message.from_user.username or "", message.from_user.first_name or "")
+    await ensure_user(
+        message.from_user.id,
+        message.from_user.username or "",
+        message.from_user.first_name or ""
+    )
     user = await get_user(message.from_user.id)
     await message.answer(
         f"👋 Привет, <b>{message.from_user.first_name}</b>!\n\n"
@@ -264,7 +299,8 @@ async def cmd_start(message: Message):
 
 
 @router.message(Command("menu"))
-async def cmd_menu(message: Message):
+async def cmd_menu(message: Message, state: FSMContext):
+    await state.clear()
     await message.answer("🏠 Главное меню:", reply_markup=main_menu_kb())
 
 
@@ -283,6 +319,7 @@ async def cmd_help(message: Message):
         "/auction — аукцион\n"
         "/transfer &lt;user_id&gt; &lt;amount&gt; — перевод\n"
         "/id — узнать свой ID\n"
+        "/cancel — отменить действие"
     )
 
 
@@ -353,13 +390,13 @@ async def do_work_logic(user_id):
 
 @router.message(Command("daily"))
 async def cmd_daily(message: Message):
-    ok, text = await do_daily_logic(message.from_user.id)
+    _, text = await do_daily_logic(message.from_user.id)
     await message.answer(text)
 
 
 @router.message(Command("work"))
 async def cmd_work(message: Message):
-    ok, text = await do_work_logic(message.from_user.id)
+    _, text = await do_work_logic(message.from_user.id)
     await message.answer(text)
 
 
@@ -370,7 +407,8 @@ async def cmd_transfer(message: Message):
         await message.answer("Использование: /transfer &lt;user_id&gt; &lt;amount&gt;")
         return
     try:
-        to_id = int(parts[1]); amount = int(parts[2])
+        to_id = int(parts[1])
+        amount = int(parts[2])
     except ValueError:
         await message.answer("Неверные параметры.")
         return
@@ -386,18 +424,21 @@ async def cmd_transfer(message: Message):
         return
     to_user = await get_user(to_id)
     if not to_user:
-        await message.answer("Получатель не найден (он должен запустить бота).")
+        await message.answer("Получатель не найден (он должен сначала запустить бота).")
         return
     await add_balance(message.from_user.id, -amount, f"transfer to {to_id}")
     await add_balance(to_id, amount, f"transfer from {message.from_user.id}")
     await message.answer(f"✅ Переведено {amount} монет пользователю <code>{to_id}</code>.")
     try:
-        await message.bot.send_message(to_id, f"💸 Вам перевели <b>{amount}</b> монет от <code>{message.from_user.id}</code>.")
+        await message.bot.send_message(
+            to_id,
+            f"💸 Вам перевели <b>{amount}</b> монет от <code>{message.from_user.id}</code>."
+        )
     except Exception:
         pass
 
 
-# ==================== МЕНЮ CALLBACKS ====================
+# ==================== CALLBACK МЕНЮ ====================
 
 @router.callback_query(F.data == "menu_main")
 async def cb_main(callback: CallbackQuery, state: FSMContext):
@@ -455,9 +496,11 @@ async def cb_work(callback: CallbackQuery):
 
 @router.callback_query(F.data == "menu_top")
 async def cb_top(callback: CallbackQuery):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT first_name, balance, level FROM users WHERE banned=0 ORDER BY balance DESC LIMIT 10") as cur:
+        async with db.execute(
+            "SELECT first_name, balance, level FROM users WHERE banned=0 ORDER BY balance DESC LIMIT 10"
+        ) as cur:
             rows = await cur.fetchall()
     lines = ["🏆 <b>Топ игроков</b>\n"]
     for i, r in enumerate(rows, 1):
@@ -467,10 +510,24 @@ async def cb_top(callback: CallbackQuery):
     await callback.answer()
 
 
+@router.message(Command("top"))
+async def cmd_top(message: Message):
+    async with await db_connect() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT first_name, balance, level FROM users WHERE banned=0 ORDER BY balance DESC LIMIT 10"
+        ) as cur:
+            rows = await cur.fetchall()
+    lines = ["🏆 <b>Топ игроков</b>\n"]
+    for i, r in enumerate(rows, 1):
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
+        lines.append(f"{medal} {r['first_name']} — <b>{r['balance']}</b> 💰 (ур. {r['level']})")
+    await message.answer("\n".join(lines))
+
+
 # ==================== МАГАЗИН ====================
 
-@router.message(Command("shop"))
-async def cmd_shop(message: Message):
+def shop_kb():
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for item_id, item in ITEMS.items():
         kb.inline_keyboard.append([InlineKeyboardButton(
@@ -478,19 +535,17 @@ async def cmd_shop(message: Message):
             callback_data=f"shop_item:{item_id}"
         )])
     kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")])
-    await message.answer("🛒 <b>Магазин</b>\n\nВыбери предмет:", reply_markup=kb)
+    return kb
+
+
+@router.message(Command("shop"))
+async def cmd_shop(message: Message):
+    await message.answer("🛒 <b>Магазин</b>\n\nВыбери предмет:", reply_markup=shop_kb())
 
 
 @router.callback_query(F.data == "menu_shop")
 async def cb_shop(callback: CallbackQuery):
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
-    for item_id, item in ITEMS.items():
-        kb.inline_keyboard.append([InlineKeyboardButton(
-            text=f"{item['name']} — {item['price']} 💰",
-            callback_data=f"shop_item:{item_id}"
-        )])
-    kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")])
-    await callback.message.edit_text("🛒 <b>Магазин</b>\n\nВыбери предмет:", reply_markup=kb)
+    await callback.message.edit_text("🛒 <b>Магазин</b>\n\nВыбери предмет:", reply_markup=shop_kb())
     await callback.answer()
 
 
@@ -593,17 +648,20 @@ async def cb_sell(callback: CallbackQuery):
 
 @router.message(Command("auction"))
 async def cmd_auction(message: Message):
-    await message.answer("🔨 Аукцион:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Список лотов", callback_data="menu_auction")],
-        [InlineKeyboardButton(text="➕ Создать лот", callback_data="auc_create")]
-    ]))
+    await message.answer(
+        "🔨 Аукцион:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📋 Список лотов", callback_data="menu_auction")],
+            [InlineKeyboardButton(text="➕ Создать лот", callback_data="auc_create")]
+        ])
+    )
 
 
 @router.callback_query(F.data == "menu_auction")
 async def cb_auction(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT a.*, u.first_name as seller_name FROM auctions a "
@@ -652,12 +710,10 @@ async def cb_auction(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# ----- Ставка -----
-
 @router.callback_query(F.data.startswith("auc_bid:"))
 async def cb_auc_bid(callback: CallbackQuery, state: FSMContext):
     auction_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM auctions WHERE id=? AND active=1", (auction_id,)) as cur:
             a = await cur.fetchone()
@@ -693,7 +749,8 @@ async def process_bid_amount(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     auction_id = data["auction_id"]
-    async with aiosqlite.connect(DB_PATH) as db:
+
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM auctions WHERE id=? AND active=1", (auction_id,)) as cur:
             a = await cur.fetchone()
@@ -717,15 +774,28 @@ async def process_bid_amount(message: Message, state: FSMContext):
     if user["balance"] < amount:
         await message.answer(f"❌ Недостаточно средств. У вас {user['balance']}.")
         return
-    if a["current_bidder"]:
-        await add_balance(a["current_bidder"], a["current_price"], "bid refund")
-    await add_balance(message.from_user.id, -amount, f"bid #{auction_id}")
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE auctions SET current_price=?, current_bidder=? WHERE id=?",
-                         (amount, message.from_user.id, auction_id))
-        await db.execute("INSERT INTO bids (auction_id, user_id, amount, created_at) VALUES (?,?,?,?)",
-                         (auction_id, message.from_user.id, amount, int(time.time())))
+
+    async with await db_connect() as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT current_bidder, current_price, active FROM auctions WHERE id=?", (auction_id,)) as cur:
+            cur_row = await cur.fetchone()
+        if not cur_row or cur_row["active"] != 1:
+            await state.clear()
+            await message.answer("Лот больше не активен.")
+            return
+        if cur_row["current_bidder"]:
+            await add_balance(cur_row["current_bidder"], cur_row["current_price"], "bid refund")
+        await add_balance(message.from_user.id, -amount, f"bid #{auction_id}")
+        await db.execute(
+            "UPDATE auctions SET current_price=?, current_bidder=? WHERE id=?",
+            (amount, message.from_user.id, auction_id)
+        )
+        await db.execute(
+            "INSERT INTO bids (auction_id, user_id, amount, created_at) VALUES (?,?,?,?)",
+            (auction_id, message.from_user.id, amount, int(time.time()))
+        )
         await db.commit()
+
     await message.answer(f"✅ Ставка <b>{amount}</b> принята на лот #{auction_id}!")
     await state.clear()
 
@@ -733,7 +803,7 @@ async def process_bid_amount(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("auc_buyout:"))
 async def cb_auc_buyout(callback: CallbackQuery):
     auction_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM auctions WHERE id=? AND active=1", (auction_id,)) as cur:
             a = await cur.fetchone()
@@ -751,6 +821,14 @@ async def cb_auc_buyout(callback: CallbackQuery):
     if user["balance"] < a["buyout"]:
         await callback.answer(f"❌ Недостаточно средств. Нужно {a['buyout']}, у вас {user['balance']}", show_alert=True)
         return
+
+    async with await db_connect() as db:
+        cur = await db.execute("UPDATE auctions SET active=0 WHERE id=? AND active=1", (auction_id,))
+        await db.commit()
+        if cur.rowcount != 1:
+            await callback.answer("Лот уже завершён", show_alert=True)
+            return
+
     if a["current_bidder"]:
         await add_balance(a["current_bidder"], a["current_price"], "bid refund")
     await add_balance(callback.from_user.id, -a["buyout"], f"buyout #{auction_id}")
@@ -758,10 +836,14 @@ async def cb_auc_buyout(callback: CallbackQuery):
     seller_get = a["buyout"] - tax
     await add_balance(a["seller_id"], seller_get, f"sale #{auction_id}")
     await add_item(callback.from_user.id, a["item_id"], a["quantity"])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE auctions SET active=0, current_bidder=?, current_price=? WHERE id=?",
-                         (callback.from_user.id, a["buyout"], auction_id))
+
+    async with await db_connect() as db:
+        await db.execute(
+            "UPDATE auctions SET current_bidder=?, current_price=? WHERE id=?",
+            (callback.from_user.id, a["buyout"], auction_id)
+        )
         await db.commit()
+
     await callback.answer(f"✅ Вы выкупили лот #{auction_id} за {a['buyout']}!", show_alert=True)
     try:
         await callback.bot.send_message(
@@ -771,8 +853,6 @@ async def cb_auc_buyout(callback: CallbackQuery):
     except Exception:
         pass
 
-
-# ----- Создание лота -----
 
 @router.callback_query(F.data == "auc_create")
 async def cb_auc_create(callback: CallbackQuery, state: FSMContext):
@@ -823,7 +903,7 @@ async def cb_auc_qty(callback: CallbackQuery, state: FSMContext):
         return
     await state.update_data(qty=qty)
     await state.set_state(CreateAuction.start_price)
-    await callback.message.edit_text(f"Введите стартовую цену (минимум 1):\n(/cancel — отмена)")
+    await callback.message.edit_text("Введите стартовую цену (минимум 1):\n(/cancel — отмена)")
     await callback.answer()
 
 
@@ -889,7 +969,7 @@ async def auc_dur(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
         return
     ends_at = int(time.time()) + dur
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         cur = await db.execute(
             "INSERT INTO auctions (seller_id, item_id, quantity, start_price, current_price, buyout, ends_at, active, created_at) "
             "VALUES (?,?,?,?,?,?,?,1,?)",
@@ -911,7 +991,7 @@ async def auc_dur(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("auc_cancel:"))
 async def cb_auc_cancel(callback: CallbackQuery):
     auction_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM auctions WHERE id=? AND active=1", (auction_id,)) as cur:
             a = await cur.fetchone()
@@ -925,10 +1005,13 @@ async def cb_auc_cancel(callback: CallbackQuery):
     if a["current_bidder"]:
         await callback.answer("Нельзя отменить лот, есть ставки", show_alert=True)
         return
-    await add_item(callback.from_user.id, a["item_id"], a["quantity"])
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE auctions SET active=0 WHERE id=?", (auction_id,))
+    async with await db_connect() as db:
+        cur = await db.execute("UPDATE auctions SET active=0 WHERE id=? AND active=1", (auction_id,))
         await db.commit()
+        if cur.rowcount != 1:
+            await callback.answer("Лот уже завершён", show_alert=True)
+            return
+    await add_item(callback.from_user.id, a["item_id"], a["quantity"])
     await callback.answer(f"✅ Лот #{auction_id} отменён, предмет возвращён.", show_alert=True)
 
 
@@ -938,19 +1021,25 @@ async def auction_checker(bot: Bot):
     while True:
         try:
             now = int(time.time())
-            async with aiosqlite.connect(DB_PATH) as db:
+            async with await db_connect() as db:
                 db.row_factory = aiosqlite.Row
                 async with db.execute("SELECT * FROM auctions WHERE active=1 AND ends_at<=?", (now,)) as cur:
                     rows = await cur.fetchall()
+
                 for row in rows:
                     a = dict(row)
+                    cur_upd = await db.execute(
+                        "UPDATE auctions SET active=0 WHERE id=? AND active=1", (a["id"],)
+                    )
+                    await db.commit()
+                    if cur_upd.rowcount != 1:
+                        continue
+
                     if a["current_bidder"]:
                         tax = int(a["current_price"] * TAX)
                         seller_get = a["current_price"] - tax
                         await add_balance(a["seller_id"], seller_get, f"sale #{a['id']}")
                         await add_item(a["current_bidder"], a["item_id"], a["quantity"])
-                        await db.execute("UPDATE auctions SET active=0 WHERE id=?", (a["id"],))
-                        await db.commit()
                         try:
                             await bot.send_message(
                                 a["seller_id"],
@@ -969,8 +1058,6 @@ async def auction_checker(bot: Bot):
                             pass
                     else:
                         await add_item(a["seller_id"], a["item_id"], a["quantity"])
-                        await db.execute("UPDATE auctions SET active=0 WHERE id=?", (a["id"],))
-                        await db.commit()
                         try:
                             await bot.send_message(
                                 a["seller_id"],
@@ -992,7 +1079,6 @@ async def cmd_admin(message: Message, bot: Bot):
         return
     await message.answer(
         "👑 <b>Админ-панель</b>\n\n"
-        "Команды:\n"
         "/admin_addcoins &lt;user_id&gt; &lt;amount&gt;\n"
         "/admin_setcoins &lt;user_id&gt; &lt;amount&gt;\n"
         "/admin_ban &lt;user_id&gt;\n"
@@ -1001,7 +1087,7 @@ async def cmd_admin(message: Message, bot: Bot):
         "/admin_stats\n"
         "/admin_auctions\n"
         "/admin_forceend &lt;auction_id&gt;\n"
-        "/admin_broadcast &lt;text&gt;\n"
+        "/admin_broadcast &lt;text&gt;"
     )
 
 
@@ -1116,7 +1202,7 @@ async def cmd_admin_stats(message: Message, bot: Bot):
     if not await is_admin(bot, message):
         await message.answer("⛔ Нет прав.")
         return
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         async with db.execute("SELECT COUNT(*), COALESCE(SUM(balance),0) FROM users") as cur:
             row = await cur.fetchone()
         async with db.execute("SELECT COUNT(*) FROM auctions WHERE active=1") as cur:
@@ -1140,7 +1226,7 @@ async def cmd_admin_auctions(message: Message, bot: Bot):
     if not await is_admin(bot, message):
         await message.answer("⛔ Нет прав.")
         return
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM auctions WHERE active=1 ORDER BY ends_at ASC") as cur:
             rows = await cur.fetchall()
@@ -1172,9 +1258,11 @@ async def cmd_admin_forceend(message: Message, bot: Bot):
     except ValueError:
         await message.answer("Неверный ID.")
         return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE auctions SET ends_at=? WHERE id=? AND active=1",
-                         (int(time.time()) - 1, aid))
+    async with await db_connect() as db:
+        await db.execute(
+            "UPDATE auctions SET ends_at=? WHERE id=? AND active=1",
+            (int(time.time()) - 1, aid)
+        )
         await db.commit()
     await message.answer(f"✅ Лот #{aid} будет завершён в течение 30 секунд.")
 
@@ -1189,7 +1277,7 @@ async def cmd_admin_broadcast(message: Message, bot: Bot):
         await message.answer("Использование: /admin_broadcast &lt;text&gt;")
         return
     text = parts[1]
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with await db_connect() as db:
         async with db.execute("SELECT user_id FROM users WHERE banned=0") as cur:
             rows = await cur.fetchall()
     sent = 0
@@ -1203,11 +1291,21 @@ async def cmd_admin_broadcast(message: Message, bot: Bot):
     await message.answer(f"✅ Отправлено: {sent}/{len(rows)}")
 
 
-# ==================== ЗАПУСК ====================
+# ==================== ЗАПУСК ЧЕРЕЗ ORBITCALL ====================
 
 async def main():
     await db_init()
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+    session = AiohttpSession(
+        api=TelegramAPIServer.from_base(API_BASE)
+    )
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
     dp = Dispatcher()
     dp.include_router(router)
     dp.message.middleware(UserMiddleware())
@@ -1215,8 +1313,11 @@ async def main():
 
     asyncio.create_task(auction_checker(bot))
 
-    logger.info("Бот запущен")
-    await dp.start_polling(bot)
+    logger.info(f"Бот запущен через {API_BASE}")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
